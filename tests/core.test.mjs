@@ -1,0 +1,106 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { thresholds, state, plan, collapseDraft, recover } from '../lib/core.mjs';
+import { install } from '../lib/adapter.mjs';
+const message = (id, role = 'user', extra = {}) => ({type:'message', id, message:{role, content:`message ${id}`, ...extra}});
+const make = (n, first=1) => Array.from({length:n},(_,i)=>message(`e${first+i}`, i%2?'assistant':'user'));
+const persist = (branch,drafts) => branch.push(...drafts.map((e,i)=>({...e,id:`draft${branch.length+i}`})));
+const model={provider:'test',id:'model',contextWindow:200000};
+
+test('thresholds honor model overrides and reject unavailable limits',()=>{
+  assert.deepEqual(thresholds(model,{tokens:155000},{compaction:{reserveTokens:20000,modelOverrides:{'test/model':{reserveTokens:40000}}}}),{used:155000,limit:160000,fraction:155000/160000,action:136000,warning:128000,enabled:true});
+  assert.equal(thresholds(model,{tokens:null}),null);
+  assert.equal(thresholds({contextWindow:4096},{tokens:2000}),null);
+  assert.equal(thresholds(model,{tokens:1000},{compaction:{enabled:false}}).enabled,false);
+});
+
+test('two collapses preserve earlier summaries, last 10 and exact raw history',()=>{
+  const branch=make(20), original=structuredClone(branch);
+  let s=state(branch,branch), p=plan(s);
+  assert.equal(p.ids.length,10); assert.equal(p.throughId,'e10');
+  persist(branch,collapseDraft(p,'first summary'));
+  branch.push(...make(10,21)); s=state(branch,branch); p=plan(s);
+  assert.equal(p.ids.length,10); assert.equal(p.throughId,'e20');
+  assert.ok(!p.ids.includes('e1'));
+  persist(branch,collapseDraft(p,'second summary'));
+  s=state(branch,branch);
+  assert.equal(s.records.size,2); assert.equal(s.raw.length,10);
+  assert.deepEqual(branch.slice(0,20),original);
+  assert.match(s.edits.get('e1'),/first summary/);
+  assert.match(s.edits.get('e11'),/second summary/);
+  assert.equal(JSON.parse(JSON.parse(recover(branch,s,{eventId:'e1'})).data).message.content,'message e1');
+  assert.equal(JSON.parse(JSON.parse(recover(branch,s,{collapseId:'e1'})).data).length,10);
+});
+
+test('tool batches are kept intact at a cutoff, including parallel results',()=>{
+  const b=make(20);
+  b[8]=message('e9','assistant',{content:[{type:'toolCall',id:'a'},{type:'toolCall',id:'b'}]});
+  b[9]=message('e10','toolResult',{toolCallId:'a'});
+  b[10]=message('e11','toolResult',{toolCallId:'b'});
+  const s=state(b,b);
+  assert.equal(plan(s).throughId,'e8');
+  assert.equal(plan(s,'e10').throughId,'e8');
+  assert.throws(()=>plan(s,'e11'));
+});
+
+test('system, metadata, custom messages, prior edits and native compactions are excluded',()=>{
+  const b=[message('sys','system'),{type:'custom_message',id:'warn'},{type:'compaction',id:'native'},...make(21),{type:'context_edit',targetId:'e1',replacement:'foreign edit'}];
+  const s=state(b,b);
+  assert.equal(s.raw.length,20);
+  assert.equal(plan(s).ids[0],'e2');
+  for(const id of ['sys','warn','native','e1']) assert.ok(!plan(s).ids.includes(id));
+});
+
+test('retrieve is branch-scoped, paginates exactly, and rejects invalid input',()=>{
+  const b=make(20); b[0].message.content='😀'.repeat(12000);
+  const s=state(b,b); let offset=0, text='';
+  do { const page=JSON.parse(recover(b,s,{eventId:'e1',offset,limit:751})); text+=page.data; offset=page.nextOffset; } while(offset!==null);
+  assert.deepEqual(JSON.parse(text),b[0]);
+  assert.throws(()=>recover(b,s,{eventId:'missing'}));
+  assert.throws(()=>recover(b,s,{eventId:'e1',collapseId:'e1'}));
+  assert.throws(()=>recover(b,s,{eventId:'e1',limit:0}));
+});
+
+test('branch restoration and native selection do not reselect archived events',()=>{
+  const b=make(20); persist(b,collapseDraft(plan(state(b,b)),'summary'));
+  const resumed=structuredClone(b);
+  assert.equal(state(resumed,resumed).records.size,1);
+  assert.equal(state(resumed.slice(0,20),resumed.slice(0,20)).records.size,0);
+  assert.equal(state(resumed,resumed.slice(12)).raw.length,8);
+});
+
+function mock(branch, tokens) {
+  const handlers={}, tools={};
+  const pi={on:(name,fn)=>handlers[name]=fn,registerTool:t=>tools[t.name]=t,getSettings:()=>({compaction:{reserveTokens:0}})};
+  const Type=new Proxy({}, {get:()=>()=>({})});
+  install(pi,Type);
+  const ctx={model,getContextUsage:()=>({tokens}),sessionManager:{getBranch:()=>branch,buildContextEntries:()=>branch}};
+  return {handlers,tools,ctx};
+}
+
+test('hook stays silent below warning; warns without performing collapse',()=>{
+  const b=make(20);
+  let h=mock(b,159999);
+  assert.equal(h.handlers.context({messages:[]},h.ctx),undefined);
+  h=mock(b,160000);
+  const out=h.handlers.context({messages:[]},h.ctx);
+  assert.match(out.messages[0].content,/Approaching threshold/);
+  assert.match(out.messages[0].content,/throughEventId e10/);
+  assert.equal(b.length,20);
+  h=mock(b,170000);
+  assert.match(h.handlers.context({messages:[]},h.ctx).messages[0].content,/Threshold reached/);
+});
+
+test('adapter commits requested collapse only on completed boundary, handles conflicts',async()=>{
+  const b=make(20), {handlers,tools,ctx}=mock(b,170000);
+  const req=await tools.collapse.execute('x',{throughEventId:'e10',summary:'state'},null,null,ctx);
+  const toolResult={toolName:'collapse',details:req.details};
+  assert.equal(handlers.turn_end({outcome:'aborted',toolResults:[toolResult]},ctx),undefined);
+  const conflict=handlers.turn_end({outcome:'completed',toolResults:[toolResult],entries:[{type:'context_edit',targetId:'e2',replacement:'other'}]},ctx);
+  assert.match(conflict.entries.at(-1).content,/Conflicting/);
+  const result=handlers.turn_end({outcome:'completed',toolResults:[toolResult],entries:[]},ctx);
+  assert.equal(result.entries.length,11); persist(b,result.entries);
+  assert.equal(state(b,b).raw.length,10);
+  const res=await tools.retrieve.execute('r',{collapseId:'e1'},null,null,ctx);
+  assert.equal(JSON.parse(JSON.parse(res.content[0].text).data).length,10);
+});

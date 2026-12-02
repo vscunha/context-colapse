@@ -1,0 +1,12 @@
+{
+  "name": "context-collapse",
+  "version": "0.1.0",
+  "description": "Agent-driven, reversible context collapse for Pi",
+  "type": "module",
+  "license": "MIT",
+  "keywords": ["pi-package", "context", "collapse", "agents"],
+  "pi": {"extensions": ["./extensions/context-collapse.ts"], "skills": ["./skills"]},
+  "peerDependencies": {"typebox": "*"},
+  "scripts": {"test": "node --test tests/*.test.mjs"},
+  "engines": {"node": ">=22"}
+}
