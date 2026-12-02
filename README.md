@@ -55,22 +55,7 @@ collapse_point   = native_threshold × 0.85
 
 The thresholds use the current model and its effective reserve configuration, so they adapt when the model changes.
 
-```mermaid
-flowchart TD
-    A["Agent continues working"] --> B{"Estimated usage"}
-    B -->|"Below 80%"| C["No warning"]
-    B -->|"80% to below 85%"| D["Warn: approaching collapse point"]
-    B -->|"85% or above"| E["Advise agent to collapse at a safe point"]
-    C --> A
-    D --> A
-    E --> F{"Agent decides"}
-    F -->|"Continue"| A
-    F -->|"Collapse"| G["Agent writes summary and calls collapse"]
-    G --> H["Apply edits at completed turn boundary"]
-    H --> A
-    B -.->|"Native threshold reached first"| I["Pi's native compaction"]
-    I --> A
-```
+![Context monitoring and collapse thresholds](docs/diagrams/thresholds.svg)
 
 For example, with a 200,000-token model window and a 16,384-token reserve:
 
@@ -88,26 +73,7 @@ These are project defaults, not a required compression ratio. If native compacti
 
 Imagine a conversation with 20 events. The agent can summarize events 1–10 and keep events 11–20 unchanged.
 
-```mermaid
-flowchart TD
-    subgraph BEFORE["Before collapse — active context"]
-        direction LR
-        A["Events 1–10"] --- B["Events 11–20"]
-    end
-    A -->|"Agent writes a summary"| S
-    A -.->|"Originals stay in session history"| H
-    B -->|"Preserved unchanged"| R
-    subgraph AFTER["After collapse — active context"]
-        direction LR
-        S["Summary 1<br/>References to events 1–10"] --- R["Events 11–20"]
-    end
-    H[("Original events 1–10")]
-    S -.->|"retrieve by ID"| H
-    classDef archived fill:#64748b,color:#fff,stroke:#475569
-    classDef recent fill:#166534,color:#fff,stroke:#14532d
-    class A,S,H archived
-    class B,R recent
-```
+![Before and after a context collapse](docs/diagrams/before-after.svg)
 
 The summary is created by the agent itself, using the information it considers important for continuing the task. There is no fixed target summary size or compression ratio.
 
@@ -117,36 +83,7 @@ The plugin replaces one old message with the summary and hides the other selecte
 
 As the session grows, each additional collapse creates a new, independent summary. Previous summaries are not collapsed again by this plugin.
 
-```mermaid
-flowchart TD
-    subgraph INITIAL["Initial context"]
-        direction LR
-        A1["Events 1–10"] --- A2["Events 11–20"]
-    end
-    subgraph FIRST["First collapse"]
-        direction LR
-        B1["Summary 1<br/>Events 1–10"] --- B2["Events 11–20"]
-    end
-    subgraph GROWTH["Ten more events arrive"]
-        direction LR
-        C1["Summary 1"] --- C2["Events 11–20"] --- C3["Events 21–30"]
-    end
-    subgraph SECOND["Second collapse"]
-        direction LR
-        D1["Summary 1<br/>Events 1–10"] --- D2["Summary 2<br/>Events 11–20"] --- D3["Events 21–30"]
-    end
-    A1 --> B1
-    A2 --> B2
-    B1 --> C1
-    B2 --> C2
-    C1 --> D1
-    C2 --> D2
-    C3 --> D3
-    classDef summary fill:#64748b,color:#fff,stroke:#475569
-    classDef recent fill:#166534,color:#fff,stroke:#14532d
-    class B1,C1,D1,D2 summary
-    class A2,B2,C3,D3 recent
-```
+![Successive collapses preserve previous summaries and recent events](docs/diagrams/successive.svg)
 
 Each collapse protects:
 
@@ -161,16 +98,7 @@ Event numbers in these diagrams are illustrative. The implementation uses stable
 
 A summary is not expected to preserve every line of every log. Instead, it contains references to the archived events.
 
-```mermaid
-flowchart LR
-    A["Active context<br/>Summary + stable references"] --> B["Agent needs an exact detail"]
-    B --> C["retrieve"]
-    C --> D[("Pi session history<br/>Original events + collapse index")]
-    D --> E["Return requested original content"]
-    E --> F["Agent continues working"]
-    classDef summary fill:#64748b,color:#fff,stroke:#475569
-    class A,D summary
-```
+![Recover an original event by ID](docs/diagrams/retrieve-flow.svg)
 
 The agent can retrieve the list of original event IDs for a collapse, inspect a particular event, or read long events in pages. Retrieval is scoped to the active session branch.
 
@@ -213,26 +141,7 @@ Long responses are paginated. Pass the returned `nextOffset` as `offset` to read
 
 One package, one skill, one monitoring hook and two agent tools.
 
-```mermaid
-flowchart TD
-    A["Pi coding agent"]
-    S["Skill<br/>When and how to collapse"]
-    W["Context hook<br/>Usage warnings"]
-    C["collapse<br/>Agent-written summary"]
-    R["retrieve<br/>Original event access"]
-    E["turn_end hook<br/>Validate and persist edits"]
-    H[("Pi session history<br/>Original events + edits + index")]
-    S --> A
-    W --> A
-    A --> C
-    A --> R
-    C --> E
-    E --> H
-    R --> H
-    H --> R
-    R --> A
-    H --> W
-```
+![Context Collapse plugin architecture](docs/diagrams/architecture.svg)
 
 | Component | Responsibility |
 | --- | --- |
