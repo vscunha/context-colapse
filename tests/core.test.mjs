@@ -101,8 +101,11 @@ test('adapter commits requested collapse only on completed boundary, handles con
   assert.equal(handlers.turn_end({outcome:'aborted',toolResults:[toolResult]},ctx),undefined);
   const conflict=handlers.turn_end({outcome:'completed',toolResults:[toolResult],entries:[{type:'context_edit',targetId:'e2',replacement:'other'}]},ctx);
   assert.match(conflict.entries.at(-1).content,/Conflicting/);
+  assert.equal(conflict.continue,undefined);
   const result=handlers.turn_end({outcome:'completed',toolResults:[toolResult],entries:[]},ctx);
-  assert.equal(result.entries.length,11); persist(b,result.entries);
+  assert.equal(result.entries.length,11);
+  assert.equal(result.continue,true);
+  persist(b,result.entries);
   assert.equal(state(b,b).raw.length,10);
   const res=await tools.retrieve.execute('r',{collapseId:'e1'},null,null,ctx);
   assert.equal(JSON.parse(JSON.parse(res.content[0].text).data).length,10);
@@ -158,4 +161,19 @@ test('manual preview rejects mixed arguments and safely handles short history or
   assert.match((await execute({summary:'no cutoff'})).content[0].text,/Provide/);
   assert.match((await execute({throughEventId:'unknown',summary:'bad'})).content[0].text,/not requested/);
   assert.equal(b.length,11);
+});
+
+test('automatic collapse tells the model to continue and requests only one boundary continuation',async()=>{
+  const b=make(20), h=mock(b,170000);
+  const warning=h.handlers.context({messages:[]},h.ctx).messages[0].content;
+  assert.match(warning,/Without asking the user/);
+  assert.match(warning,/Do not send a final response/);
+  const result=await h.tools.collapse.execute('x',{throughEventId:'e10',summary:'next: resume work'},null,null,h.ctx);
+  assert.match(result.content[0].text,/before the next model step/);
+  assert.match(result.content[0].text,/Continue the original task/);
+  const out=h.handlers.turn_end({outcome:'completed',toolResults:[{toolName:'collapse',details:result.details}],entries:[]},h.ctx);
+  assert.equal(out.continue,true);
+  persist(b,out.entries);
+  assert.equal(h.handlers.turn_end({outcome:'completed',toolResults:[],entries:[]},h.ctx),undefined);
+  assert.equal(h.handlers.turn_end({outcome:'aborted',toolResults:[],entries:[]},h.ctx),undefined);
 });

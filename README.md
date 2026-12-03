@@ -8,7 +8,7 @@ The agent writes its own summaries. Recent events stay intact, and original info
 
 **No ads. No telemetry. No external storage. No extra LLM calls.**
 
-> **Status:** Experimental v0.2.0 for Pi. Unit tests use a simulated host; live integration is still pending.
+> **Status:** Experimental v0.2.1 for Pi. Unit tests use a simulated host; live integration is still pending.
 
 ## Installation
 
@@ -32,7 +32,7 @@ The hook measures usage relative to the model's **native compaction threshold** 
 
 ![Context monitoring and collapse thresholds](docs/diagrams/thresholds.svg)
 
-At 80%, the hook warns the agent. At 85%, the agent is encouraged to collapse. The hook never forces a collapse, and native compaction remains available as a fallback.
+At 80%, the hook warns the agent. At 85%, the agent should collapse eligible history itself, then resume the current task without user interaction. The hook never invokes the tool on its behalf; native compaction remains available as a fallback.
 
 ### 2. Collapse older events
 
@@ -90,7 +90,7 @@ One package, two skills, two agent tools, and Pi's own session history.
 
 ![Context Collapse plugin architecture](docs/diagrams/architecture.svg)
 
-The [automatic skill](skills/context-collapse/SKILL.md) guides the model; the [manual skill](skills/collapse/SKILL.md) bypasses the usage threshold on request. The [extension](lib/adapter.mjs) monitors usage and applies context edits at the completed turn boundary. The [core](lib/core.mjs) handles event selection and retrieval.
+The [automatic skill](skills/context-collapse/SKILL.md) guides the model; the [manual skill](skills/collapse/SKILL.md) bypasses the usage threshold on request. The [extension](lib/adapter.mjs) monitors usage and applies context edits after the tool-call batch and requests the next model step. The [core](lib/core.mjs) handles event selection and retrieval.
 
 ## Supported harnesses
 
