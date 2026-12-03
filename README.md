@@ -8,7 +8,7 @@ The agent writes its own summaries. Recent events stay intact, and original info
 
 **No ads. No telemetry. No external storage. No extra LLM calls.**
 
-> **Status:** Experimental v0.2.1 for Pi. Unit tests use a simulated host; live integration is still pending.
+> **Status:** Experimental v0.2.2 for Pi. Unit tests use a simulated host; live integration is still pending.
 
 ## Installation
 

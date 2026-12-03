@@ -4,7 +4,18 @@ import { thresholds, state, plan, collapseDraft, recover } from '../lib/core.mjs
 import { install } from '../lib/adapter.mjs';
 const message = (id, role = 'user', extra = {}) => ({type:'message', id, message:{role, content:`message ${id}`, ...extra}});
 const make = (n, first=1) => Array.from({length:n},(_,i)=>message(`e${first+i}`, i%2?'assistant':'user'));
-const persist = (branch,drafts) => branch.push(...drafts.map((e,i)=>({...e,id:`draft${branch.length+i}`})));
+// Match Pi's appendContextEdit replacement contract instead of accepting arbitrary drafts.
+const validateDraft = e => {
+  if (e.type !== 'context_edit' || e.replacement === null) return;
+  const r = e.replacement;
+  assert.ok(r && typeof r === 'object' &&
+    (typeof r.content === 'string' || Array.isArray(r.content)),
+    'Context edit replacement must be null or contain string/array content');
+};
+const persist = (branch,drafts) => {
+  drafts.forEach(validateDraft);
+  branch.push(...drafts.map((e,i)=>({...e,id:`draft${branch.length+i}`})));
+};
 const model={provider:'test',id:'model',contextWindow:200000};
 
 test('thresholds honor model overrides and reject unavailable limits',()=>{
@@ -26,8 +37,8 @@ test('two collapses preserve earlier summaries, last 10 and exact raw history',(
   s=state(branch,branch);
   assert.equal(s.records.size,2); assert.equal(s.raw.length,10);
   assert.deepEqual(branch.slice(0,20),original);
-  assert.match(s.edits.get('e1'),/first summary/);
-  assert.match(s.edits.get('e11'),/second summary/);
+  assert.match(s.edits.get('e1').content,/first summary/);
+  assert.match(s.edits.get('e11').content,/second summary/);
   assert.equal(JSON.parse(JSON.parse(recover(branch,s,{eventId:'e1'})).data).message.content,'message e1');
   assert.equal(JSON.parse(JSON.parse(recover(branch,s,{collapseId:'e1'})).data).length,10);
 });
@@ -176,4 +187,22 @@ test('automatic collapse tells the model to continue and requests only one bound
   persist(b,out.entries);
   assert.equal(h.handlers.turn_end({outcome:'completed',toolResults:[],entries:[]},h.ctx),undefined);
   assert.equal(h.handlers.turn_end({outcome:'aborted',toolResults:[],entries:[]},h.ctx),undefined);
+});
+
+test('Pi context-edit contract accepts a wrapped summary and null omissions for 251 events',()=>{
+  const b=make(261), snapshot=structuredClone(b);
+  const p=plan(state(b,b));
+  assert.equal(p.ids.length,251);
+  assert.throws(()=>validateDraft({type:'context_edit',targetId:p.anchorId,replacement:'invalid bare string'}),/replacement must be null/);
+  const drafts=collapseDraft(p,'summary for 251 events');
+  assert.equal(drafts.length,252);
+  assert.deepEqual(drafts.filter(e=>e.type==='context_edit' && e.replacement!==null).map(e=>e.targetId),[p.anchorId]);
+  assert.match(drafts.find(e=>e.targetId===p.anchorId).replacement.content,/summary for 251 events/);
+  assert.equal(drafts.filter(e=>e.type==='context_edit' && e.replacement===null).length,250);
+  persist(b,drafts);
+  assert.deepEqual(b.slice(0,261),snapshot);
+  const s=state(b,b);
+  assert.equal(s.raw.length,10);
+  assert.equal(s.records.get(p.anchorId).ids.length,251);
+  assert.equal(JSON.parse(JSON.parse(recover(b,s,{eventId:'e1'})).data).message.content,'message e1');
 });
