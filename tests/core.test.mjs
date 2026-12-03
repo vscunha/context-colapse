@@ -70,12 +70,15 @@ test('branch restoration and native selection do not reselect archived events',(
 });
 
 function mock(branch, tokens) {
-  const handlers={}, tools={};
-  const pi={on:(name,fn)=>handlers[name]=fn,registerTool:t=>tools[t.name]=t,getSettings:()=>({compaction:{reserveTokens:0}})};
+  const handlers={}, tools={}, commands={}, sent=[];
+  const pi={on:(name,fn)=>handlers[name]=fn,registerTool:t=>tools[t.name]=t,
+    registerCommand:(name,cmd)=>commands[name]=cmd,
+    sendUserMessage:(message,options)=>sent.push({message,options}),
+    getSettings:()=>({compaction:{reserveTokens:0}})};
   const Type=new Proxy({}, {get:()=>()=>({})});
   install(pi,Type);
   const ctx={model,getContextUsage:()=>({tokens}),sessionManager:{getBranch:()=>branch,buildContextEntries:()=>branch}};
-  return {handlers,tools,ctx};
+  return {handlers,tools,ctx,commands,sent};
 }
 
 test('hook stays silent below warning; warns without performing collapse',()=>{
@@ -103,4 +106,47 @@ test('adapter commits requested collapse only on completed boundary, handles con
   assert.equal(state(b,b).raw.length,10);
   const res=await tools.retrieve.execute('r',{collapseId:'e1'},null,null,ctx);
   assert.equal(JSON.parse(JSON.parse(res.content[0].text).data).length,10);
+});
+
+test('manual slash command invokes user-only skill after idle', async()=>{
+  const h=mock(make(20),1000);
+  let idle=false;
+  h.ctx.waitForIdle=async()=>{idle=true; assert.equal(h.sent.length,0);};
+  await h.commands.collapse.handler('',h.ctx);
+  assert.equal(idle,true);
+  assert.deepEqual(h.sent,[{message:'/skill:collapse',options:{expandPromptTemplates:true}}]);
+  await h.commands.collapse.handler('continue tests',h.ctx);
+  assert.equal(h.sent.at(-1).message,'/skill:collapse continue tests');
+});
+
+test('manual preview and collapse work below warning threshold without changing history until commit', async()=>{
+  const b=make(20), h=mock(b,1000);
+  const execute=args=>h.tools.collapse.execute('x',args,null,null,h.ctx);
+  assert.equal(h.handlers.context({messages:[]},h.ctx),undefined);
+  const preview=await execute({preview:true});
+  assert.equal(preview.details.available,true);
+  assert.equal(preview.details.throughEventId,'e10');
+  assert.equal(preview.details.events.length,10);
+  assert.equal(b.length,20);
+  // The preview and subsequent model turn may add raw events; the selected cutoff remains fixed.
+  b.push(...make(4,21));
+  const req=await execute({throughEventId:preview.details.throughEventId,summary:'manual summary'});
+  assert.deepEqual(req.details.contextCollapse.ids,preview.details.events.map(e=>e.id));
+  const result=h.handlers.turn_end({outcome:'completed',toolResults:[{toolName:'collapse',details:req.details}],entries:[]},h.ctx);
+  persist(b,result.entries);
+  const s=state(b,b);
+  assert.equal(s.records.size,1);
+  assert.equal(s.raw.length,14);
+  assert.equal(s.records.get('e1').ids.length,10);
+  assert.equal(JSON.parse(JSON.parse(recover(b,s,{eventId:'e1'})).data).message.content,'message e1');
+});
+
+test('manual preview rejects mixed arguments and safely handles short history or invalid cutoff',async()=>{
+  const b=make(11), h=mock(b,0);
+  const execute=args=>h.tools.collapse.execute('x',args,null,null,h.ctx);
+  assert.equal((await execute({preview:true})).details.available,false);
+  assert.match((await execute({preview:true,summary:'no'})).content[0].text,/read-only/);
+  assert.match((await execute({summary:'no cutoff'})).content[0].text,/Provide/);
+  assert.match((await execute({throughEventId:'unknown',summary:'bad'})).content[0].text,/not requested/);
+  assert.equal(b.length,11);
 });

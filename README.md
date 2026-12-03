@@ -8,7 +8,7 @@ The agent writes its own summaries. Recent events stay intact, and original info
 
 **No ads. No telemetry. No external storage. No extra LLM calls.**
 
-> **Status:** Experimental v0.1.0 for Pi. Unit tests use a simulated host; live integration is still pending.
+> **Status:** Experimental v0.2.0 for Pi. Unit tests use a simulated host; live integration is still pending.
 
 ## Installation
 
@@ -16,7 +16,13 @@ The agent writes its own summaries. Recent events stay intact, and original info
 pi install git:github.com/vscunha/context-colapse
 ```
 
-Requires a recent [Pi](https://github.com/badlogic/pi-mono) version supporting structural entries in `turn_end` and `context_edit`. Start a new session or use `/reload`. The skill and extension are included.
+Requires a recent [Pi](https://github.com/badlogic/pi-mono) version supporting structural entries in `turn_end` and `context_edit`. Start a new session or use `/reload`. Both skills and the extension are included.
+
+## Manual collapse
+
+Type `/collapse` (or `/skill:collapse`) at any context usage level to request a collapse now. The agent writes the summary using the same protection rules; if there is not enough eligible history, nothing is collapsed.
+
+For an existing installation, run `pi update` in the terminal and then `/reload` in Pi.
 
 ## How it works
 
@@ -52,11 +58,15 @@ Summaries reference stable event IDs. The agent can recover exact details when n
 
 | Tool | Purpose |
 | --- | --- |
-| `collapse` | Submit an eligible cutoff ID and an agent-written summary. |
+| `collapse` | Preview eligible events or submit a cutoff ID and agent-written summary. |
 | `retrieve` | List archived event IDs by collapse ID, or read an original event by ID. |
 
 <details>
 <summary>Example tool arguments</summary>
+
+```json
+{"preview": true}
+```
 
 ```json
 {"throughEventId": "event-id-from-warning", "summary": "Build passes. Next: fix the failing integration test."}
@@ -76,11 +86,11 @@ Long retrievals are paginated using `nextOffset` and `offset`.
 
 ## Architecture
 
-One package, one skill, two agent tools, and Pi's own session history.
+One package, two skills, two agent tools, and Pi's own session history.
 
 ![Context Collapse plugin architecture](docs/diagrams/architecture.svg)
 
-The [skill](skills/context-collapse/SKILL.md) guides the model. The [extension](lib/adapter.mjs) monitors usage and applies context edits at the completed turn boundary. The [core](lib/core.mjs) handles event selection and retrieval.
+The [automatic skill](skills/context-collapse/SKILL.md) guides the model; the [manual skill](skills/collapse/SKILL.md) bypasses the usage threshold on request. The [extension](lib/adapter.mjs) monitors usage and applies context edits at the completed turn boundary. The [core](lib/core.mjs) handles event selection and retrieval.
 
 ## Supported harnesses
 
