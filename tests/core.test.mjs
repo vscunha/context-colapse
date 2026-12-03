@@ -110,13 +110,22 @@ test('adapter commits requested collapse only on completed boundary, handles con
 
 test('manual slash command invokes user-only skill after idle', async()=>{
   const h=mock(make(20),1000);
-  let idle=false;
-  h.ctx.waitForIdle=async()=>{idle=true; assert.equal(h.sent.length,0);};
+  let idleCalls=0;
+  h.ctx.waitForIdle=async()=>{
+    const expected=idleCalls++;
+    assert.equal(h.sent.length,expected);
+    await Promise.resolve();
+    assert.equal(h.sent.length,expected);
+  };
   await h.commands.collapse.handler('',h.ctx);
-  assert.equal(idle,true);
+  assert.equal(idleCalls,1);
   assert.deepEqual(h.sent,[{message:'/skill:collapse',options:{expandPromptTemplates:true}}]);
   await h.commands.collapse.handler('continue tests',h.ctx);
-  assert.equal(h.sent.at(-1).message,'/skill:collapse continue tests');
+  assert.equal(idleCalls,2);
+  assert.deepEqual(h.sent,[
+    {message:'/skill:collapse',options:{expandPromptTemplates:true}},
+    {message:'/skill:collapse continue tests',options:{expandPromptTemplates:true}},
+  ]);
 });
 
 test('manual preview and collapse work below warning threshold without changing history until commit', async()=>{
