@@ -8,7 +8,7 @@ The agent writes its own summaries. Recent events stay intact, and original info
 
 **No ads. No telemetry. No external storage. No extra LLM calls.**
 
-> **Status:** Experimental v0.2.2 for Pi. Unit tests use a simulated host; live integration is still pending.
+> **Status:** Experimental v0.2.3 for Pi. Unit tests use a simulated host; live integration is still pending.
 
 ## Installation
 
@@ -32,7 +32,7 @@ The hook measures usage relative to the model's **native compaction threshold** 
 
 ![Context monitoring and collapse thresholds](docs/diagrams/thresholds.svg)
 
-At 80%, the hook warns the agent. At 85%, the agent should collapse eligible history itself, then resume the current task without user interaction. The hook never invokes the tool on its behalf; native compaction remains available as a fallback.
+At 80%, the hook warns the agent. At 85%, the agent should collapse eligible history itself, then resume the current task without user interaction. The hook never invokes the tool on its behalf; native compaction remains available as a fallback. If Pi does not persist a requested collapse, the extension stops requesting more on that history until native compaction, rather than burning tokens in a retry loop.
 
 ### 2. Collapse older events
 
