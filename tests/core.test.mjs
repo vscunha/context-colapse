@@ -206,3 +206,35 @@ test('Pi context-edit contract accepts a wrapped summary and null omissions for 
   assert.equal(s.records.get(p.anchorId).ids.length,251);
   assert.equal(JSON.parse(JSON.parse(recover(b,s,{eventId:'e1'})).data).message.content,'message e1');
 });
+
+test('a lost commit warns once and never requests another summary, even after reload', async()=>{
+  const b=make(25), h=mock(b,170000);
+  const call=(host,args)=>host.tools.collapse.execute('x',args,null,null,host.ctx);
+  const req=await call(h,{throughEventId:'e15',summary:'pending'});
+  assert.equal(req.details.status,'requested');
+  assert.equal((await call(h,{throughEventId:'e15',summary:'same batch'})).details.status,'pending');
+  // As on a host that cannot commit the structural boundary, the tool result
+  // exists even though turn_end did not append anything.
+  b.push(message('lost','toolResult',{toolName:'collapse',toolCallId:'abc',details:req.details}));
+  const warning=h.handlers.context({messages:[]},h.ctx).messages[0].content;
+  assert.match(warning,/not persisted.*Do not retry/);
+  assert.equal(h.handlers.context({messages:[]},h.ctx),undefined);
+  assert.equal((await call(h,{throughEventId:'e15',summary:'repeat'})).details.status,'not_applied');
+  const reloaded=mock(b,170000);
+  assert.equal((await call(reloaded,{throughEventId:'e15',summary:'repeat after reload'})).details.status,'not_applied');
+  b.push({type:'compaction',id:'native'}, ...make(20,100));
+  assert.match(reloaded.handlers.context({messages:[]},reloaded.ctx).messages[0].content,/Threshold reached/);
+});
+
+test('a durable commit clears the guard and permits the next independent collapse', async()=>{
+  const b=make(20), h=mock(b,170000), execute=args=>h.tools.collapse.execute('x',args,null,null,h.ctx);
+  const req=await execute({throughEventId:'e10',summary:'first'}), result={role:'toolResult',toolName:'collapse',details:req.details};
+  b.push({type:'message',id:'saved-tool-result',message:result});
+  const out=h.handlers.turn_end({outcome:'completed',toolResults:[result],entries:[]},h.ctx);
+  persist(b,out.entries);
+  b.push(...make(20,100));
+  const w=h.handlers.context({messages:[]},h.ctx).messages[0].content;
+  assert.match(w,/Threshold reached/);
+  const p=await execute({preview:true});
+  assert.equal((await execute({throughEventId:p.details.throughEventId,summary:'second'})).details.status,'requested');
+});

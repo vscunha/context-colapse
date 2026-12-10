@@ -14,3 +14,5 @@ The user explicitly requested a collapse. Do not wait for the usage warning or t
 4. Report the outcome briefly. The tool initially reports a request, not a committed edit. If you need to confirm it, use `retrieve` with the returned collapse ID after the turn boundary. If rejected, say so; do not retry blindly.
 
 If the user supplied a next task with the command, resume that work after the collapse at a safe boundary. Otherwise, stop after reporting the outcome. Never clear the session or invoke native compaction just to satisfy this manual request.
+
+A request is not proof of a committed edit. If Pi reports that the edit was not persisted, do not call collapse again on that history; continue your task and let native compaction handle it.
