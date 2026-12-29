@@ -102,7 +102,9 @@ test('hook stays silent below warning; warns without performing collapse',()=>{
   assert.match(out.messages[0].content,/throughEventId e10/);
   assert.equal(b.length,20);
   h=mock(b,170000);
-  assert.match(h.handlers.context({messages:[]},h.ctx).messages[0].content,/Threshold reached/);
+  const warning = h.handlers.context({messages:[]},h.ctx).messages[0].content;
+  assert.match(warning,/Threshold reached/);
+  assert.match(warning,/next eligible action you MUST follow the collapse skill/);
 });
 
 test('adapter commits requested collapse only on completed boundary, handles conflicts',async()=>{
