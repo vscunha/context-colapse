@@ -4,6 +4,7 @@ import {
   ACT, WARN, SUMMARY_PREFIX, FAILURE, PLUGIN, TOOL_COLLAPSE, TOOL_RETRIEVE,
   MAX_MESSAGES, SUMMARY_LIMIT, ARCHIVE_CHUNK_CHARS, ARCHIVE_TOTAL_CHARS,
   STATE_VALUE_JSON_LIMIT, ARCHIVE_MAX_CHUNKS, ARCHIVE_STATE_CHARS,
+  MAX_ARCHIVE_ENTRIES, archiveBudgetFromIndex, defaultArchiveBudget, fitArchivePayload, planWithinBudget,
   hashIds, claudeThresholds, adaptRows, claudePlan, previewFrom, archivePayload,
   splitArchive, archiveChunkId, joinArchive, verifyPlan, claudeWarningText,
   pageData, rowsMatchHandles, buildCompactedMessages, compactionMessages,
@@ -21,6 +22,17 @@ function makeRows(n: number, prefix = 'u', start = 0) {
 }
 function usageValue(used: number) {
   return { context: { window: 200000, tokens: used, breakdown: { totalTokens: used, rawMaxTokens: 200000, maxTokens: 200000, autoCompactThreshold: 100000, isAutoCompactEnabled: true } } }
+}
+function usageLarge(used: number) {
+  return { context: { window: 1000000, tokens: used, breakdown: { totalTokens: used, rawMaxTokens: 256000, maxTokens: 256000, autoCompactThreshold: 223000, isAutoCompactEnabled: true } } }
+}
+function largeRows(turns = 324, textChars = 9900) {
+  return Array.from({ length: turns }, (_, i) => ({
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    text: 'S'.repeat(textChars),
+    toolUses: [],
+    uuid: `u${i}`,
+  }))
 }
 
 // ---------- Pure adapter tests ----------
@@ -583,4 +595,244 @@ test('automatic applies are capped at two per threshold epoch and user input sta
   await env.$.prompt.submit({ text: 'start a new epoch' })
   const blocked = await callTool(env, 'Bash', { command: 'ls' })
   expect(blocked.deny).toContain('Threshold reached')
+})
+
+// ---------- Oversized archive / native fallback regressions ----------
+
+test('oversized eligible prefix selects the largest archive-fitting cutoff within real limits', () => {
+  const rows = largeRows()
+  const full = claudePlan(rows).p
+  expect(full.ids).toHaveLength(314)
+  const fullFit = fitArchivePayload(rows, full, defaultArchiveBudget())
+  expect(fullFit.ok).toBe(false)
+  expect(fullFit.reason).toContain('3126292')
+  const budget = defaultArchiveBudget()
+  expect(budget.raw).toBe(ARCHIVE_TOTAL_CHARS)
+  expect(budget.state).toBe(ARCHIVE_STATE_CHARS)
+  expect(budget.entries).toBe(MAX_ARCHIVE_ENTRIES)
+  const planned = planWithinBudget(rows, budget)
+  expect(planned.available).toBe(true)
+  expect(planned.limited).toBe(true)
+  expect(planned.fullEligibleEvents).toBe(314)
+  expect(planned.p.ids.length).toBeLessThan(314)
+  expect(planned.check.ok).toBe(true)
+  expect(planned.check.chars).toBeLessThanOrEqual(ARCHIVE_TOTAL_CHARS)
+  const preview = previewFrom(rows)
+  expect(preview.available).toBe(true)
+  expect(preview.storageLimited).toBe(true)
+  expect(preview.fullEligibleEvents).toBe(314)
+  expect(preview.throughEventId).toBe(planned.p.throughId)
+  expect(preview.events.map((e: any) => e.id)).toEqual(planned.p.ids)
+  expect(preview.events.some((e: any) => e.id === 'u313')).toBe(false)
+  const payload = archivePayload(rows, planned.p.ids, planned.p.anchorId, planned.p.throughId)
+  expect(payload.length).toBe(planned.check.chars)
+  const archive = joinArchive(splitArchive(payload))
+  expect(archive.events.map((e: any) => e.uuid)).toEqual(planned.p.ids)
+  expect(archive.events[0].text).toBe(rows[0].text)
+  expect(archive.events.at(-1).text).toBe(rows[planned.p.ids.length - 1].text)
+  // Remaining budget shrinks and existing entries reduce the available budget.
+  const smallerBudget = { ...budget, raw: planned.check.chars - 1 }
+  const smaller = planWithinBudget(rows, smallerBudget)
+  expect(smaller.available).toBe(true)
+  expect(smaller.p.ids.length).toBeLessThan(planned.p.ids.length)
+  const fromIndex = archiveBudgetFromIndex([{ id: 'old', chunks: 4, chars: 179000, encoded: 179500 }])
+  expect(fromIndex.raw).toBe(ARCHIVE_TOTAL_CHARS - 179000)
+  expect(fromIndex.state).toBe(ARCHIVE_STATE_CHARS - 179500)
+  expect(fromIndex.entries).toBe(MAX_ARCHIVE_ENTRIES - 1)
+  const exhausted = planWithinBudget(rows, { raw: ARCHIVE_TOTAL_CHARS, state: 0, entries: 1 })
+  expect(exhausted.available).toBe(false)
+  expect(exhausted.hasEligible).toBe(true)
+  expect(exhausted.reason).toContain('No eligible prefix fits')
+})
+
+test('individual event larger than archive ceiling preserves prefix identity and never partial-corrupts', () => {
+  const hugeFirst = [
+    { role: 'user', text: 'H'.repeat(ARCHIVE_TOTAL_CHARS + 20000), toolUses: [], uuid: 'h0' },
+    ...Array.from({ length: 24 }, (_, i) => ({ role: i % 2 ? 'user' : 'assistant', text: 'small ' + i, toolUses: [], uuid: `q${i}` })),
+  ]
+  const blocked = previewFrom(hugeFirst)
+  expect(blocked.available).toBe(false)
+  expect(blocked.reason).toContain('No eligible prefix fits')
+  const smallBefore = Array.from({ length: 20 }, (_, i) => ({ role: i % 2 === 0 ? 'user' : 'assistant', text: 'small ' + i, toolUses: [], uuid: `m${i}` }))
+  const hugeMiddle = [
+    ...smallBefore,
+    { role: 'user', text: 'H'.repeat(ARCHIVE_TOTAL_CHARS + 20000), toolUses: [], uuid: 'm20' },
+    ...Array.from({ length: 10 }, (_, i) => ({ role: i % 2 ? 'user' : 'assistant', text: 'tail ' + i, toolUses: [], uuid: `t${i}` })),
+  ]
+  const preview = previewFrom(hugeMiddle)
+  expect(preview.available).toBe(true)
+  expect(preview.storageLimited).toBe(true)
+  expect(preview.throughEventId).toBe('m19')
+  expect(preview.events).toHaveLength(20)
+  expect(preview.events.some((e: any) => e.id === 'm20')).toBe(false)
+  const ids = preview.events.map((e: any) => e.id)
+  const payload = archivePayload(hugeMiddle, ids, 'm0', preview.throughEventId)
+  expect(payload).not.toContain('HHHHHHHHHH')
+  expect(joinArchive(splitArchive(payload)).events.map((e: any) => e.uuid)).toEqual(ids)
+})
+
+test('archive-fitting selection respects tool-call/result batches and never splits them', () => {
+  const rows = [
+    { role: 'user', text: 'A'.repeat(10000), toolUses: [], uuid: 'c0' },
+    { role: 'assistant', text: 'A'.repeat(10000), toolUses: [], uuid: 'c1' },
+    { role: 'user', text: 'A'.repeat(10000), toolUses: [], uuid: 'c2' },
+    { role: 'assistant', text: 'A'.repeat(10000), toolUses: [{ tool_use_id: 'call1', tool: 'Bash' }], uuid: 'c3' },
+    { role: 'user', text: 'A'.repeat(10000), toolUses: [], toolResults: [{ tool_use_id: 'call1', text: 'ok' }], uuid: 'c4' },
+    ...Array.from({ length: 25 }, (_, i) => ({ role: i % 2 ? 'user' : 'assistant', text: 'T'.repeat(10000), toolUses: [], uuid: `t${i}` })),
+  ]
+  const small = planWithinBudget(rows, { raw: 35000, state: ARCHIVE_STATE_CHARS, entries: 1 })
+  expect(small.available).toBe(true)
+  expect(small.p.ids).toEqual(['c0', 'c1', 'c2'])
+  expect(small.p.ids).not.toContain('c3')
+  expect(small.p.ids).not.toContain('c4')
+  const complete = planWithinBudget(rows, { raw: 55000, state: ARCHIVE_STATE_CHARS, entries: 1 })
+  expect(complete.available).toBe(true)
+  expect(complete.p.ids).toEqual(['c0', 'c1', 'c2', 'c3', 'c4'])
+  const preview = previewFrom(rows, { raw: 55000, state: ARCHIVE_STATE_CHARS, entries: 1 })
+  expect(preview.events.map((e: any) => e.id)).toEqual(['c0', 'c1', 'c2', 'c3', 'c4'])
+})
+
+test('large history collapse uses preview cutoff, refuses oversized explicit cutoff, and preserves retrieval/identity after handoff', async ($, on) => {
+  const rows = largeRows()
+  const env = await setup($, on, { rows, usage: usageLarge(193603) })
+  await fireTurnStart(env)
+  const preview = JSON.parse((await callTool(env, TOOL_COLLAPSE, { preview: true })).result)
+  expect(preview.available).toBe(true)
+  expect(preview.storageLimited).toBe(true)
+  expect(preview.fullEligibleEvents).toBe(314)
+  expect(preview.events.length).toBeLessThan(314)
+  const denied = await callTool(env, 'Bash', { command: 'ls' })
+  expect(denied.deny).toContain('Threshold reached')
+  expect(denied.deny).toContain(`throughEventId ${preview.throughEventId}`)
+  expect(denied.deny).not.toContain('throughEventId u313')
+  const fullRefused = await callTool(env, TOOL_COLLAPSE, { throughEventId: 'u313', summary: 'too large' })
+  expect(fullRefused.result).toContain('Collapse not requested')
+  expect(fullRefused.result).toContain('largest archive-fitting cutoff')
+  expect(fullRefused.result).not.toContain('fallback is active')
+  const req = await callTool(env, TOOL_COLLAPSE, { throughEventId: preview.throughEventId, summary: 'partial archive summary' })
+  expect(req.result).toContain(`Collapse requested for ${preview.events.length} events`)
+  const ids = preview.events.map((e: any) => e.id)
+  const archivedFirst = JSON.parse(JSON.parse((await callTool(env, TOOL_RETRIEVE, { eventId: ids[0], limit: 32000 })).result).data)
+  expect(archivedFirst.uuid).toBe(ids[0])
+  expect(archivedFirst.text).toBe(rows[0].text)
+  const list = JSON.parse(JSON.parse((await callTool(env, TOOL_RETRIEVE, { collapseId: ids[0] })).result).data)
+  expect(list.map((e: any) => e.id)).toEqual(ids)
+  const keptId = rows[ids.length].uuid
+  const kept = JSON.parse(JSON.parse((await callTool(env, TOOL_RETRIEVE, { eventId: keptId, limit: 32000 })).result).data)
+  expect(kept.uuid).toBe(keptId)
+  // Apply the partial handoff: archive originals are replaced by summary, kept originals stay recoverable.
+  const anchorId = preview.events.find((e: any) => e.role === 'user').id
+  const request = { anchorId, throughId: preview.throughEventId, count: ids.length, idsHash: hashIds(ids) }
+  const eMessages = env.rows.map((r: any, i: number) => ({ ...r, handle: `h${i}` }))
+  const built = compactionMessages(env.rows, eMessages, request, { anchorId, summary: 'partial archive summary' }, true)
+  expect(built).not.toBeNull()
+  env.setCompact(() => ({ messages: built.messages }))
+  await fireTurnComplete(env)
+  await env.clock.settle()
+  const byHandle = new Map(eMessages.map((m: any) => [m.handle, m]))
+  let summaryCount = 0
+  env.rows = built.messages.map((m: any) => {
+    if (m.handle && byHandle.has(m.handle)) {
+      const { handle, ...rest } = byHandle.get(m.handle)
+      return { ...rest }
+    }
+    summaryCount += 1
+    return { role: 'user', text: m.text, toolUses: [], uuid: `summary-${summaryCount}` }
+  })
+  expect(env.rows[0].text).toContain('partial archive summary')
+  expect(env.rows[0].text).toContain(`Archived ${ids.length} events`)
+  expect(env.rows.some((r: any) => r.uuid === keptId)).toBe(true)
+  const after = JSON.parse(JSON.parse((await callTool(env, TOOL_RETRIEVE, { eventId: ids[0], limit: 32000 })).result).data)
+  expect(after.uuid).toBe(ids[0])
+  expect(after.text).toBe(rows[0].text)
+})
+
+test('when no collapse fits, native fallback releases tools once and does not reappear in a loop', async ($, on) => {
+  const rows = [
+    { role: 'user', text: 'H'.repeat(ARCHIVE_TOTAL_CHARS + 20000), toolUses: [], uuid: 'huge0' },
+    ...Array.from({ length: 34 }, (_, i) => ({ role: i % 2 ? 'user' : 'assistant', text: 'x' + i, toolUses: [], uuid: `v${i}` })),
+  ]
+  const env = await setup($, on, { rows, usage: usageLarge(193603) })
+  await fireTurnStart(env)
+  const first = await callTool(env, 'Bash', { command: 'ls' })
+  expect(first.result).toBe('tool ran: Bash')
+  expect(env.session.appended()).toHaveLength(1)
+  expect(env.session.appended()[0].message.content[0].text).toContain('Native compaction fallback is active')
+  expect(env.session.appended()[0].message.content[0].text).toContain('tools are not blocked')
+  const second = await callTool(env, 'Read', { file_path: 'x' })
+  expect(second.result).toBe('tool ran: Read')
+  const preview = await callTool(env, TOOL_COLLAPSE, { preview: true })
+  expect(preview.result).toContain('No eligible prefix fits')
+  const blockedReq = await callTool(env, TOOL_COLLAPSE, { throughEventId: 'v19', summary: 'retry huge' })
+  expect(blockedReq.result).toContain('Native compaction fallback is active')
+  expect(blockedReq.result).toContain('without retrying collapse')
+  expect(env.session.appended()).toHaveLength(1)
+  await fireTurnComplete(env)
+  await env.clock.settle()
+  expect(env.submitted).toHaveLength(0)
+  expect(env.session.appended()).toHaveLength(1)
+  // New user prompts and steps must not resurrect the MUST gate or nudge.
+  for (let i = 0; i < 3; i++) {
+    await env.$.prompt.submit({ text: 'new user task ' + i })
+    const allowed = await callTool(env, 'Bash', { command: 'echo ' + i })
+    expect(allowed.result).toBe('tool ran: Bash')
+    await fireTurnComplete(env, { turnId: `tw${i}` })
+    await env.clock.settle()
+  }
+  expect(env.submitted.filter((e: any) => e.origin?.kind === 'plugin')).toHaveLength(0)
+  expect(env.session.appended()).toHaveLength(1)
+  // Native compaction replaces the guarded history; the fallback guard clears.
+  env.rows = makeRows(30, 'fresh')
+  await fireTurnStart(env, 'native-compacted')
+  const freshPreview = await callTool(env, TOOL_COLLAPSE, { preview: true })
+  expect(JSON.parse(freshPreview.result).available).toBe(true)
+})
+
+test('exhausted archive budget falls back after a partial archive and keeps tools open', async ($, on) => {
+  // Each row is large enough that two rows nearly fill the archive budget.
+  const rows = Array.from({ length: 30 }, (_, i) => ({
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    text: 'B'.repeat(85000),
+    toolUses: [],
+    uuid: `b${i}`,
+  }))
+  const env = await setup($, on, { rows, usage: usageLarge(193603) })
+  await fireTurnStart(env)
+  const preview = JSON.parse((await callTool(env, TOOL_COLLAPSE, { preview: true })).result)
+  expect(preview.available).toBe(true)
+  expect(preview.storageLimited).toBe(true)
+  expect(preview.events.length).toBe(2)
+  const req = await callTool(env, TOOL_COLLAPSE, { throughEventId: preview.throughEventId, summary: 'two big rows' })
+  expect(req.result).toContain('Collapse requested for 2 events')
+  const ids = preview.events.map((e: any) => e.id)
+  const anchorId = preview.events.find((e: any) => e.role === 'user').id
+  const request = { anchorId, throughId: preview.throughEventId, count: ids.length, idsHash: hashIds(ids) }
+  const eMessages = env.rows.map((r: any, i: number) => ({ ...r, handle: `h${i}` }))
+  const built = compactionMessages(env.rows, eMessages, request, { anchorId, summary: 'two big rows' }, true)
+  expect(built).not.toBeNull()
+  env.setCompact(() => ({ messages: built.messages }))
+  await fireTurnComplete(env)
+  await env.clock.settle()
+  const byHandle = new Map(eMessages.map((m: any) => [m.handle, m]))
+  let summaryCount = 0
+  env.rows = built.messages.map((m: any) => {
+    if (m.handle && byHandle.has(m.handle)) {
+      const { handle, ...rest } = byHandle.get(m.handle)
+      return { ...rest }
+    }
+    summaryCount += 1
+    return { role: 'user', text: m.text, toolUses: [], uuid: `summary-${summaryCount}` }
+  })
+  // Remaining archive budget cannot fit the next 85k-character event.
+  env.usage = usageLarge(193603)
+  const blocked = await callTool(env, 'Bash', { command: 'ls' })
+  expect(blocked.result).toBe('tool ran: Bash')
+  expect(env.session.appended().length).toBeGreaterThanOrEqual(1)
+  expect(env.session.appended().at(-1).message.content[0].text).toContain('Native compaction fallback is active')
+  const again = await callTool(env, 'Read', { file_path: 'x' })
+  expect(again.result).toBe('tool ran: Read')
+  const promptsBefore = env.submitted.length
+  await fireTurnComplete(env)
+  await env.clock.settle()
+  expect(env.submitted).toHaveLength(promptsBefore)
 })

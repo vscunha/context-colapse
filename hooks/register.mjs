@@ -10,6 +10,10 @@ import {
   SUMMARY_LIMIT,
   ARCHIVE_TOTAL_CHARS,
   ARCHIVE_STATE_CHARS,
+  MAX_ARCHIVE_ENTRIES,
+  archiveBudgetFromIndex,
+  planWithinBudget,
+  fitArchivePayload,
   hashIds,
   claudeThresholds,
   claudePlan,
@@ -30,7 +34,6 @@ const MAX_BLOCKED = 2;
 const MAX_PENDING_BLOCKS = 2;
 const MAX_TOTAL_BLOCKS = 12;
 const MAX_AUTO_APPLIES = 2;
-const MAX_ARCHIVE_ENTRIES = 120;
 
 // Per-process working state; durable state lives in $.state with lasts: "transcript".
 let collapseBusy = false;
@@ -163,6 +166,45 @@ async function saveArchive($, collapseId, throughId, ids, rows) {
   }
   const next = [...index.filter(entry => entry.id !== collapseId), { id: collapseId, chunks: chunks.length, chars: payload.length, encoded }];
   await setArchiveIndex($, next);
+}
+
+function fallbackNotice(reason) {
+  return `[Context collapse] Collapse is not viable on this history because the archive does not fit the transcript-persisted limits (${reason}). Native compaction fallback is active; tools are not blocked. Continue the original task and do not retry collapse on this history.`;
+}
+
+function fallbackResult(reason) {
+  return `Collapse not requested: ${reason} Native compaction fallback is active; tools are not blocked. Continue the original task without retrying collapse on this history.`;
+}
+
+async function activateFallback($, guard, reason) {
+  let existing = null;
+  try { existing = await getRequest($); } catch {}
+  if (existing?.status === "failed" || existing?.status === "requested") return existing;
+  const request = {
+    version: 1,
+    commitProtocol: COMMIT_PROTOCOL,
+    anchorId: typeof guard?.anchorId === "string" ? guard.anchorId : "",
+    throughId: typeof guard?.throughId === "string" ? guard.throughId : "",
+    count: 0,
+    idsHash: "",
+    status: "failed",
+    reason: reason ?? "Archive storage limits prevent collapse on this history.",
+    reported: true,
+    fallback: true,
+  };
+  try {
+    await setPending($, null);
+    await setRequest($, request);
+  } catch { return null; }
+  resetAfterApply(true);
+  try { await appendUserNote($, fallbackNotice(request.reason)); } catch {}
+  return request;
+}
+
+async function planForHistory($, rows) {
+  const index = await getArchiveIndex($);
+  const budget = archiveBudgetFromIndex(index);
+  return { budget, ...planWithinBudget(rows, budget) };
 }
 
 async function loadArchive($, collapseId) {
@@ -307,7 +349,9 @@ async function handleCollapse($, e) {
     }
     let rows;
     try { rows = await readRows($); } catch (error) { return { result: "Collapse preview failed: " + error.message }; }
-    const previewResult = previewFrom(rows);
+    let previewResult;
+    try { previewResult = previewFrom(rows, archiveBudgetFromIndex(await getArchiveIndex($))); }
+    catch (error) { return { result: "Collapse preview failed: " + error.message }; }
     if (!previewResult.available) {
       return { result: previewResult.reason ?? "No eligible older events can be safely collapsed." };
     }
@@ -339,6 +383,9 @@ async function handleCollapse($, e) {
       return { result: "A collapse is already pending in this turn; end this turn now. Do not submit another." };
     }
     if (synced.request?.status === "failed" || (synced.request?.status === "requested" && !synced.pending)) {
+      if (synced.request?.fallback) {
+        return { result: fallbackResult(synced.request.reason ?? "Archive storage limits prevent collapse on this history.") };
+      }
       return { result: FAILURE };
     }
     if (!synced.request) {
@@ -370,9 +417,28 @@ async function handleCollapse($, e) {
     if (!p || p.throughId !== e.throughEventId) {
       return { result: "No safe collapse at that cutoff. Request a fresh preview or use the next valid warning." };
     }
+    let budget;
+    try { budget = archiveBudgetFromIndex(await getArchiveIndex($)); }
+    catch (error) { return { result: "Collapse not requested: " + error.message }; }
+    const fit = fitArchivePayload(rows, p, budget);
+    if (!fit.ok) {
+      let feasible;
+      try { feasible = previewFrom(rows, budget); } catch {}
+      if (feasible?.available) {
+        return { result: `Collapse not requested: ${fit.reason} Request a fresh preview for the largest archive-fitting cutoff (throughEventId ${feasible.throughEventId}, ${feasible.events.length} events) or choose a smaller fitting cutoff; native compaction remains available.` };
+      }
+      await activateFallback($, { anchorId: p.anchorId, throughId: p.throughId }, fit.reason);
+      return { result: fallbackResult(fit.reason) };
+    }
     try {
       await saveArchive($, p.anchorId, p.throughId, p.ids, rows);
     } catch (error) {
+      let feasible;
+      try { feasible = previewFrom(rows, archiveBudgetFromIndex(await getArchiveIndex($))); } catch {}
+      if (!feasible?.available) {
+        await activateFallback($, { anchorId: p.anchorId, throughId: p.throughId }, error.message);
+        return { result: fallbackResult(error.message) };
+      }
       return { result: "Collapse not requested: " + error.message };
     }
     const request = {
@@ -418,14 +484,17 @@ async function gateOtherTool($) {
     let rows;
     try { rows = await readRows($); } catch { return null; }
     if (rows.length > MAX_MESSAGES) return null;
-    let p;
-    try { p = claudePlan(rows).p; } catch { return null; }
-    if (!p) return null;
+    let planInfo;
+    try { planInfo = await planForHistory($, rows); } catch { return null; }
     const request = await getRequest($);
     if (request?.status === "failed" && rowsContainRequestIds(rows, request)) return null;
     if (rowsUncommittedRequest(rows)) return null;
+    if (!planInfo.available) {
+      if (planInfo.hasEligible) await activateFallback($, planInfo.guard, planInfo.reason);
+      return null;
+    }
     warningActive = true;
-    try { await appendUserNote($, claudeWarningText(t, p, "warning")); } catch {}
+    try { await appendUserNote($, claudeWarningText(t, planInfo.p, "warning")); } catch {}
     return null;
   }
   if (gateReleased || gateBlockedRounds >= MAX_BLOCKED || gateTotalBlocked >= MAX_TOTAL_BLOCKS) {
@@ -435,15 +504,18 @@ async function gateOtherTool($) {
   let rows;
   try { rows = await readRows($); } catch { return null; }
   if (rows.length > MAX_MESSAGES) return null;
-  let p;
-  try { p = claudePlan(rows).p; } catch { return null; }
-  if (!p) return null;
+  let planInfo;
+  try { planInfo = await planForHistory($, rows); } catch { return null; }
   const request = await getRequest($);
   if (request?.status === "failed" && rowsContainRequestIds(rows, request)) return null;
   if (rowsUncommittedRequest(rows)) return null;
+  if (!planInfo.available) {
+    if (planInfo.hasEligible) await activateFallback($, planInfo.guard, planInfo.reason);
+    return null;
+  }
   gateBlockedNow = true;
   gateTotalBlocked += 1;
-  return claudeWarningText(t, p, "blocked");
+  return claudeWarningText(t, planInfo.p, "blocked");
 }
 
 async function applyPending($) {
@@ -537,14 +609,17 @@ async function maybeNudge($) {
   let rows;
   try { rows = await readRows($); } catch { return; }
   if (rows.length > MAX_MESSAGES) return;
-  let p;
-  try { p = claudePlan(rows).p; } catch { return; }
-  if (!p) return;
+  let planInfo;
+  try { planInfo = await planForHistory($, rows); } catch { return; }
   const request = await getRequest($);
   if (request?.status === "failed" && rowsContainRequestIds(rows, request)) return;
   if (rowsUncommittedRequest(rows)) return;
+  if (!planInfo.available) {
+    if (planInfo.hasEligible) await activateFallback($, planInfo.guard, planInfo.reason);
+    return;
+  }
   nudged = true;
-  const text = `${claudeWarningText(t, p, "warning")}\nCall preview if needed, submit the collapse once, then end this turn with only a minimal visible handoff status line and no other tool calls so the handoff applies; the plugin resumes the original task automatically.`;
+  const text = `${claudeWarningText(t, planInfo.p, "warning")}\nCall preview if needed, submit the collapse once, then end this turn with only a minimal visible handoff status line and no other tool calls so the handoff applies; the plugin resumes the original task automatically.`;
   await submitPromptSafe($, text);
 }
 
@@ -559,12 +634,17 @@ async function maybeWarnOnly($) {
   let rows;
   try { rows = await readRows($); } catch { return; }
   if (rows.length > MAX_MESSAGES) return;
-  let p;
-  try { p = claudePlan(rows).p; } catch { return; }
-  if (!p) return;
+  let planInfo;
+  try { planInfo = await planForHistory($, rows); } catch { return; }
+  const request = await getRequest($);
+  if (request?.status === "failed" && rowsContainRequestIds(rows, request)) return;
   if (rowsUncommittedRequest(rows)) return;
+  if (!planInfo.available) {
+    if (planInfo.hasEligible) await activateFallback($, planInfo.guard, planInfo.reason);
+    return;
+  }
   warningActive = true;
-  try { await appendUserNote($, claudeWarningText(t, p, "warning")); } catch {}
+  try { await appendUserNote($, claudeWarningText(t, planInfo.p, "warning")); } catch {}
 }
 
 async function handleCompact($, e, next) {

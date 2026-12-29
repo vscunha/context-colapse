@@ -13,6 +13,7 @@ declare module 'claude-code' {
         status: 'requested' | 'applied' | 'failed'
         reason?: string
         reported: boolean
+        fallback?: boolean
       } | null
       pending: { anchorId: string; summary: string } | null
     }
