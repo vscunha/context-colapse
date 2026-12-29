@@ -1,0 +1,4 @@
+{
+  "description": "Context collapse mod hooks for Pi-compatible shared collapse semantics on Claude Code",
+  "modules": ["./register.mjs"]
+}

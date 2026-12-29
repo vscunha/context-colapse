@@ -1,12 +1,33 @@
 {
   "name": "context-collapse",
-  "version": "0.2.3",
-  "description": "Agent-driven, reversible context collapse for Pi",
+  "version": "0.3.0",
+  "description": "Agent-driven, reversible context collapse for Pi and Claude Code",
   "type": "module",
   "license": "MIT",
-  "keywords": ["pi-package", "context", "collapse", "agents"],
-  "pi": {"extensions": ["./extensions/context-collapse.ts"], "skills": ["./skills"]},
-  "peerDependencies": {"typebox": "*"},
-  "scripts": {"test": "node --test tests/*.test.mjs"},
-  "engines": {"node": ">=22"}
+  "keywords": [
+    "pi-package",
+    "claude-code-plugin",
+    "context",
+    "collapse",
+    "agents"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/context-collapse.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
+  "peerDependencies": {
+    "typebox": "*"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "test:claude": "claude plugin test .",
+    "test:all": "npm test && claude plugin test ."
+  },
+  "engines": {
+    "node": ">=22"
+  }
 }

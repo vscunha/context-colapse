@@ -1,0 +1,16 @@
+{
+  "name": "context-collapse",
+  "owner": { "name": "vscunha" },
+  "metadata": {
+    "description": "Agent-driven, reversible context collapse for Pi and Claude Code"
+  },
+  "plugins": [
+    {
+      "name": "context-collapse",
+      "source": "./",
+      "description": "Agent-driven, reversible context collapse for Pi and Claude Code",
+      "version": "0.3.0",
+      "author": { "name": "vscunha" }
+    }
+  ]
+}
