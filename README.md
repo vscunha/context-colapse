@@ -247,3 +247,12 @@ Node.js 22+ is required. See [business rules](docs/business-rules.md) for normat
 Independent implementation inspired by [NVIDIA's context management research](https://arxiv.org/abs/2611.34147). Not affiliated with or endorsed by NVIDIA.
 
 [MIT License](LICENSE) · [Pi extension documentation](https://docs.pi.dev/latest/extensions) · [Claude Code plugin/mod documentation](https://code.claude.com/docs/en/plugins/mods/overview)
+
+
+### Deterministic synthetic-host validation of the oversize fix (f09b08b)
+
+Real Claude Code v2.1.358 host with a local synthetic Anthropic SSE server (no real credentials), disposable plugin copy with declared reduced limits (archive 400/state 600/chunk 150/4 chunks; test threshold 26400/24000, `isAutoCompactEnabled=false`; production/native 223000 unchanged):
+
+- **Partial prefix handoff/retrieve (passed):** 8 synthetic seeds; preview returned `available:true`, `storageLimited:true`, `fullEligibleEvents:8`, 2 returned events, `archiveChars:315` (not full 8); collapse applied one summary (`Archived 2 events`); auto-resume called `retrieve(eventId=anchor)` and recovered original `seed 1` text (`offset:0`, `containsSeed1:true`); resume request context 20,530 chars with summary vs 17,747 pre-collapse (summary retained seed8 but not seed1).
+- **Fallback release across 3 tool prompts (passed):** 8 synthetic seeds; archive cap 200 so no prefix fits (archive 315 >200); durable guard `{status:"failed", fallback:true, reported:true}`; one delivered note; three separate `Read` prompts each invoked the real host Read tool and returned `PROBE_OK` (`READ_OK:PROBE_OK` ×3); no MUST/blocked occurrences and no repeat notices.
+- Evidence files (synthetic only): `/tmp/ccfix_synth_report.json`, `/tmp/ccfix_srv_req_partial_handoff_retrieve.jsonl`, `/tmp/ccfix_srv_req_fallback_release_3_reads.jsonl`. Official-auth short reduced-threshold smoke of this fix remains pending.
